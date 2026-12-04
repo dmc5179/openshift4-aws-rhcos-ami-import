@@ -1,76 +1,187 @@
-#!/bin/bash -xe
-  
-#############################################
+#!/bin/bash
 #
-# Update these 4 parameters for your use case
+# Download an RHCOS VMDK, upload it to S3, import it as a snapshot and
+# register it as an AMI.
 #
-RHCOS_VERSION="4.20.13"     # RHCOS version, not OCP Version
-RHCOS_TMP="/tmp"            # Location of the RHCOS VMDK GZ or where to download it to
-S3_BUCKET="danclark-bucket" # S3 bucket to upload VMDK to
-STORAGE_CLASS="gp3"         # Storage class for the AMI by default
-#############################################
+# Progress goes to stderr and the AMI ID is the last line on stdout, so:
+#   rhcos_ami_id=$(./rhcos_ami.sh --version 4.20.13 --bucket my-bucket)
+#
+# DRY_RUN=1 (or --dry-run): print the aws/curl/gunzip commands instead of
+#                           running them (placeholder snapshot/AMI ids)
+# DEBUG=1: enable shell tracing (set -x)
 
-# Change to the temporary directory
-pushd "${RHCOS_TMP}"
+set -euo pipefail
 
-# NOTE: Uncomment the curl command if you need to download the disk
-#       This script is assuming that has been done and we are now in the disconnected world
-# Download the RHCOS metal image tarball
-curl -O https://mirror.openshift.com/pub/openshift-v4/x86_64/dependencies/rhcos/${RHCOS_VERSION:0:4}/latest/rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64.vmdk.gz
+if [[ "${DEBUG:-0}" == "1" ]]; then
+  set -x
+fi
 
-# Unpack the RHCOS metal image tarball
-gunzip rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64.vmdk.gz
+DRY_RUN="${DRY_RUN:-0}"
+RHCOS_VERSION="${RHCOS_VERSION:-}"
+S3_BUCKET="${S3_BUCKET:-}"
+RHCOS_TMP="${RHCOS_TMP:-/tmp}"
+STORAGE_CLASS="${STORAGE_CLASS:-gp3}"
+AMI_NAME="${AMI_NAME:-}"
 
-cat << EOF > ./containers.json
+usage() {
+  cat >&2 <<EOF
+Usage: $(basename "$0") [options]
+
+  --version VERSION      RHCOS version, e.g. 4.20.13 (required, or RHCOS_VERSION)
+  --bucket BUCKET        S3 bucket to upload the VMDK to (required, or S3_BUCKET)
+  --tmp DIR              Working directory for the download and containers.json
+                         (default: /tmp, or RHCOS_TMP)
+  --storage-class TYPE   EBS volume type for the AMI (default: gp3, or STORAGE_CLASS)
+  --name NAME            AMI name (default: rhcos-<version>-x86_64-aws.x86_64, or AMI_NAME)
+  --dry-run              Print aws/curl/gunzip commands instead of running them
+                         (or DRY_RUN=1)
+  -h, --help             Show this help
+EOF
+}
+
+# Print (dry run) or execute the given command
+run() {
+  if [[ "${DRY_RUN}" == "1" ]]; then
+    printf 'DRY_RUN: %s\n' "$*" >&2
+  else
+    "$@"
+  fi
+}
+
+# Require that a value follows the flag passed as $1
+need_value() {
+  if [[ $# -lt 2 ]]; then
+    echo "ERROR: ${1} requires a value" >&2
+    usage
+    exit 1
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)       need_value "$@"; RHCOS_VERSION="$2"; shift 2 ;;
+    --bucket)        need_value "$@"; S3_BUCKET="$2"; shift 2 ;;
+    --tmp)           need_value "$@"; RHCOS_TMP="$2"; shift 2 ;;
+    --storage-class) need_value "$@"; STORAGE_CLASS="$2"; shift 2 ;;
+    --name)          need_value "$@"; AMI_NAME="$2"; shift 2 ;;
+    --dry-run)       DRY_RUN=1; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    *) echo "ERROR: unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ -z "${RHCOS_VERSION}" || -z "${S3_BUCKET}" ]]; then
+  echo "ERROR: --version and --bucket are required" >&2
+  usage
+  exit 1
+fi
+
+AMI_NAME="${AMI_NAME:-rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64}"
+
+VMDK="rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64.vmdk"
+VMDK_GZ="${VMDK}.gz"
+TMP_DIR="${RHCOS_TMP%/}"
+VMDK_PATH="${TMP_DIR}/${VMDK}"
+VMDK_GZ_PATH="${TMP_DIR}/${VMDK_GZ}"
+CONTAINERS_JSON="${TMP_DIR}/containers.json"
+URL="https://mirror.openshift.com/pub/openshift-v4/x86_64/dependencies/rhcos/${RHCOS_VERSION:0:4}/latest/${VMDK_GZ}"
+
+mkdir -p "${TMP_DIR}"
+
+# Download the VMDK only when it is not already present (disconnected use:
+# copy the .vmdk.gz or the unpacked .vmdk into the tmp directory by hand)
+if [[ -f "${VMDK_PATH}" ]]; then
+  echo "Using existing ${VMDK_PATH}" >&2
+elif [[ -f "${VMDK_GZ_PATH}" ]]; then
+  echo "Using existing ${VMDK_GZ_PATH}" >&2
+  run gunzip "${VMDK_GZ_PATH}"
+else
+  run curl -fo "${VMDK_GZ_PATH}" "${URL}"
+  run gunzip "${VMDK_GZ_PATH}"
+fi
+
+write_containers_json() {
+  cat <<EOF
 {
-    "Description": "rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64",
+    "Description": "${AMI_NAME}",
     "Format": "VMDK",
     "UserBucket": {
         "S3Bucket": "${S3_BUCKET}",
-        "S3Key": "rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64.vmdk"
+        "S3Key": "${VMDK}"
     }
 }
 EOF
+}
 
-# Copy the raw disk to S3
-# It is best to just copy the image to the bucket root
-# The default roles for snapshot import tend not to work well with sub paths
-aws s3 cp "${RHCOS_TMP}/rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64.vmdk" "s3://${S3_BUCKET}/rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64.vmdk"
+if [[ "${DRY_RUN}" == "1" ]]; then
+  echo "DRY_RUN: would write ${CONTAINERS_JSON}:" >&2
+  write_containers_json >&2
+else
+  write_containers_json > "${CONTAINERS_JSON}"
+fi
+
+# Copy the raw disk to the bucket root: the default snapshot import role does
+# not work well with sub paths
+run aws s3 cp "${VMDK_PATH}" "s3://${S3_BUCKET}/${VMDK}" >&2  # progress must not reach stdout
 
 # Import the image as a snapshot
-IMPORT_ID=$(aws ec2 import-snapshot \
-    --description "rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64" \
-    --disk-container "file:///tmp/containers.json" \
-    --output text --query 'ImportTaskId')
+IMPORT_ID="$(run aws ec2 import-snapshot \
+    --description "${AMI_NAME}" \
+    --disk-container "file://${CONTAINERS_JSON}" \
+    --output text --query 'ImportTaskId')"
 
-echo "Import ID: ${IMPORT_ID}"
+if [[ "${DRY_RUN}" == "1" ]]; then
+  IMPORT_ID="import-ami-0123456789abcdef0"
+  SNAPSHOT_ID="snap-0123456789abcdef0"
+else
+  echo "Import ID: ${IMPORT_ID}" >&2
+  echo "Monitor with: aws ec2 describe-import-snapshot-tasks --import-task-ids ${IMPORT_ID}" >&2
+  echo "Waiting until the import completes" >&2
 
-echo "Use the following command to monitor the import process:"
-echo "aws ec2 describe-import-snapshot-tasks --import-task-ids ${IMPORT_ID}"
+  STATUS="unknown"
+  until [[ "${STATUS}" == "completed" || "${STATUS}" == "deleted" ]]; do
+    STATUS="$(aws ec2 describe-import-snapshot-tasks --import-task-ids "${IMPORT_ID}" \
+        --output text --query 'ImportSnapshotTasks[*].SnapshotTaskDetail.Status')"
+    [[ -n "${STATUS}" ]] || STATUS="unknown"
+    echo "Status: ${STATUS}" >&2
+    sleep 30
+  done
 
-echo "Waiting until the import completes"
+  # "deleted" means the import task failed: do not register an image
+  if [[ "${STATUS}" == "deleted" ]]; then
+    echo "ERROR: import task ${IMPORT_ID} ended in status 'deleted'" >&2
+    exit 1
+  fi
 
-STATUS="unknown"
-until [[ ${STATUS} == deleted || ${STATUS} == completed ]]
-do
-  STATUS=$(aws ec2 describe-import-snapshot-tasks --import-task-ids ${IMPORT_ID} --output text --query 'ImportSnapshotTasks[*].SnapshotTaskDetail.Status')
-  echo "Status: ${STATUS}"
-  sleep 30
-done
-
-echo "Registering the image"
-# Get the snapshot ID from the import task
-SNAPSHOT_ID=$(aws ec2 describe-import-snapshot-tasks --import-task-ids \
-                      ${IMPORT_ID} --output text --query 'ImportSnapshotTasks[*].SnapshotTaskDetail.SnapshotId')
+  SNAPSHOT_ID="$(aws ec2 describe-import-snapshot-tasks --import-task-ids "${IMPORT_ID}" \
+      --output text --query 'ImportSnapshotTasks[*].SnapshotTaskDetail.SnapshotId')"
+  if [[ -z "${SNAPSHOT_ID}" ]]; then
+    echo "ERROR: snapshot ID is empty for import task ${IMPORT_ID}" >&2
+    exit 1
+  fi
+fi
 
 # Register the image
-aws ec2 register-image \
-    --name "rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64" \
-    --ena-support \
-    --block-device-mappings \
-"[{\"DeviceName\": \"/dev/xvda\",\"Ebs\":{\"VolumeSize\":16,\"VolumeType\":\"${STORAGE_CLASS}\",\"DeleteOnTermination\":true,\"SnapshotId\":\"${SNAPSHOT_ID}\"}}]" \
-    --root-device-name '/dev/xvda' \
-    --architecture x86_64 \
-    --root-device-name '/dev/xvda' \
-    --description "rhcos-${RHCOS_VERSION}-x86_64-aws.x86_64" \
-    --virtualization-type hvm
+REGISTER_ARGS=(
+  aws ec2 register-image
+  --name "${AMI_NAME}"
+  --ena-support
+  --block-device-mappings
+  "[{\"DeviceName\": \"/dev/xvda\",\"Ebs\":{\"VolumeSize\":16,\"VolumeType\":\"${STORAGE_CLASS}\",\"DeleteOnTermination\":true,\"SnapshotId\":\"${SNAPSHOT_ID}\"}}]"
+  --root-device-name "/dev/xvda"
+  --architecture x86_64
+  --description "${AMI_NAME}"
+  --virtualization-type hvm
+  --query ImageId
+  --output text
+)
+AMI_ID="$(run "${REGISTER_ARGS[@]}")"
+
+if [[ "${DRY_RUN}" == "1" ]]; then
+  AMI_ID="ami-0123456789abcdef0"
+fi
+
+echo "Waiting for image ${AMI_ID} to become available" >&2
+run aws ec2 wait image-available --image-ids "${AMI_ID}"
+
+echo "${AMI_ID}"
