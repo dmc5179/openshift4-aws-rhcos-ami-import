@@ -84,7 +84,9 @@ TMP_DIR="${RHCOS_TMP%/}"
 VMDK_PATH="${TMP_DIR}/${VMDK}"
 VMDK_GZ_PATH="${TMP_DIR}/${VMDK_GZ}"
 CONTAINERS_JSON="${TMP_DIR}/containers.json"
-URL="https://mirror.openshift.com/pub/openshift-v4/x86_64/dependencies/rhcos/${RHCOS_VERSION:0:4}/latest/${VMDK_GZ}"
+# Version folder, not latest/: latest/ only holds the newest build, so older versions would 404.
+RHCOS_MINOR="$(printf %s "${RHCOS_VERSION}" | cut -d. -f1-2)"
+URL="https://mirror.openshift.com/pub/openshift-v4/x86_64/dependencies/rhcos/${RHCOS_MINOR}/${RHCOS_VERSION}/${VMDK_GZ}"
 
 mkdir -p "${TMP_DIR}"
 
